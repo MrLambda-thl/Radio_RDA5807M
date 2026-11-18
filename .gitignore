@@ -1,0 +1,10 @@
+build/
+.DS_Store
+.mxproject
+*.o
+*.a
+*.elf
+*.bin
+*.hex
+*.map
+*.log
