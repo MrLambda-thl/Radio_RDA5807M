@@ -21,7 +21,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+/* 应用入口声明在独立模块中，方便重新生成 CubeMX 工程。 */
+#include "radio_app.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -101,13 +102,18 @@ int main(void)
   MX_I2C1_Init();
   MX_I2C2_Init();
   /* USER CODE BEGIN 2 */
-
+  /* 外设已初始化。I2C1 接收音芯片，I2C2 接 OLED，TIM2 读旋钮，USART1 输出日志。 */
+  /* 上电只调用一次。它会准备 OLED 和收音芯片、启动 TIM2，并调到 97.70 MHz。 */
+  RadioApp_Init(&hi2c1, &hi2c2, &htim2, &huart1);
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+    /* 主循环每次推进一轮输入、搜台、RDS 和显示处理。 */
+    /* 此后每轮都调用。各任务用毫秒计数决定何时运行，主循环不用固定延时。 */
+    RadioApp_Task();
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -353,6 +359,7 @@ void Error_Handler(void)
   __disable_irq();
   while (1)
   {
+    
   }
   /* USER CODE END Error_Handler_Debug */
 }

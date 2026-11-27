@@ -45,6 +45,12 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
+    # 用户模块分别负责屏幕、输入、芯片通信、RDS 解码和应用状态。
+    Core/Src/oled.c
+    Core/Src/input.c
+    Core/Src/rda5807m.c
+    Core/Src/rds.c
+    Core/Src/radio_app.c
 )
 
 # Add include paths
