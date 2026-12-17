@@ -1,215 +1,252 @@
+/** <U>
+ * ============================================================================
+ * @file    input.c
+ * @brief   人机输入驱动实现（TIM2 硬件正交编码器 + 4 路机械按键消抖与按下事件）
+ *
+ * 【实现架构】
+ * 1. 旋转编码器（EC11）：
+ *    - 硬件层由 STM32 TIM2 正交解码模式（TI12）自动计数（硬件数字滤波 IC1/2Filter=15）。
+ *    - 驱动层通过 16 位有符号补码差值无损处理 0 <-> 65535 回绕，再以“4 脉冲/格 +
+ *      停顿 70ms 时 ±3 吸附、±1/±2 清零”的策略稳定输出物理定位格步数。
+ * 2. 机械按键（ENC / Collect / Favorites / Scan）：
+ *    - 每 5ms 轮询采样一次，连续 4 次（20ms）读到相反电平才确认状态翻转，彻底消除
+ *      机械触点弹跳。
+ *    - 确认按下后报告一次，松开消抖完成后允许下一次按压。
+ * ============================================================================
+ */
 /* 输入层。把 TIM2 计数和低电平按键转换成旋钮步数与按键事件。 */
+/* <U> 引入输入模块对外接口与数据类型定义 */
 #include "input.h"
 
+/* <U> ============================================================================
+ * 消抖与旋钮节奏常量宏定义
+ * ============================================================================ */
+/* <U> 按键 GPIO 采样周期：每 5 毫秒扫描一次 */
 #define KEY_SCAN_PERIOD_MS   5U
-#define KEY_DEBOUNCE_TICKS   4U    /* 4 * 5ms = 20ms 稳定电平消抖 */
-#define KEY_LONG_PRESS_MS    700U  /* 长按判定阈值 700ms */
-#define ENC_BURST_RESET_MS   250U  /* 停顿超过 250ms 后下一次旋转重新统计单步差值 */
+/* <U> 消抖连续确认次数：4 * 5ms = 20ms 稳定电平消抖 */
+#define KEY_DEBOUNCE_TICKS   4U
 
+/* ============================================================================
+ * 单路按键内部状态机上下文结构体
+ * ============================================================================ */
+/* <U> 定义每路按键的私有运行状态 */
 typedef struct {
-    GPIO_TypeDef *port;
+    /* <U> 按键所接 GPIO 端口基址（如 GPIOA / GPIOB） */
+    GPIO_TypeDef *port; //？
+    /* <U> 按键所接 GPIO 引脚位掩码 */
     uint16_t      pin;
-    const char   *name;
+    /* <U> 新电平连续稳定采样计数器（达到 4 确认翻转） */
     uint8_t       stable_cnt;
+    /* <U> 消抖确认后的当前按下状态（true=已按下） */
     bool          pressed;
-    bool          long_fired;
-    uint32_t      press_tick;
-    uint32_t      press_count;
+/* <U> 按键上下文类型别名 */
 } KeyCtx_t;
 
+/* ============================================================================
+ * 板载 4 路按键硬件映射表与模块静态状态变量
+ * ============================================================================ */
+/* <U> 按 KeyId_t 枚举顺序初始化 4 路按键上下文 */
 static KeyCtx_t s_keys[KEY_ID_COUNT] = {
-    {ENC_GPIO_Port,       ENC_Pin,       "ENC",       0U, false, false, 0U, 0U},
-    {Collect_GPIO_Port,   Collect_Pin,   "Collect",   0U, false, false, 0U, 0U},
-    {Favorites_GPIO_Port, Favorites_Pin, "Favorites", 0U, false, false, 0U, 0U},
-    {Scan_GPIO_Port,      Scan_Pin,      "Scan",      0U, false, false, 0U, 0U}
+    /* <U> PA2：编码器按压中键 */
+    {ENC_GPIO_Port,       ENC_Pin,       0U, false},
+    /* <U> PB12：收藏键 */
+    {Collect_GPIO_Port,   Collect_Pin,   0U, false},
+    /* <U> PB13：切换收藏夹列表键 */
+    {Favorites_GPIO_Port, Favorites_Pin, 0U, false},
+    /* <U> PB14：启动或取消搜台 */
+    {Scan_GPIO_Port,      Scan_Pin,      0U, false}
+/* <U> 结束这组数据的定义。 */
 };
 
-static TIM_HandleTypeDef *s_htim_enc = NULL;
+/* <U> 指向编码器定时器句柄（&htim2） */
+static TIM_HandleTypeDef *s_htim_enc = NULL; //？
+/* <U> 上一次读取到的 TIM2->CNT 原始 16 位计数值 */
 static uint16_t s_prev_hw_cnt = 0U;
-static EncoderState_t s_enc_state = {0};
+/* <U> 最近一次检测到编码器计数变化的毫秒时间戳 */
 static uint32_t s_last_enc_move_ms = 0U;
+/* <U> 最近一次执行按键 GPIO 扫描的毫秒时间戳 */
 static uint32_t s_last_key_scan_ms = 0U;
+/* <U> 换算物理定位格时尚未凑满 ±4 脉冲的有符号余量 */
 static int16_t  s_detent_rem = 0;
 
-/* 简易事件队列，防止同一次扫描多键变化漏事件 */
-#define EVT_QUEUE_SIZE 8U
-static KeyEvent_t s_evt_q[EVT_QUEUE_SIZE];
-static uint8_t s_evt_head = 0U;
-static uint8_t s_evt_tail = 0U;
+/* <U> 各键占一个位。同一轮多个键按下时，应用逐个取出。 */
+/* <U> 每一位对应一个按键，置 1 表示有一次按下尚未交给应用。 */
+static uint8_t s_pending_keys;
 
-/* 环形队列用 head 写入、tail 读出，留一个空位区分空和满。队列满时丢弃新事件。 */
-static void PushKeyEvent(KeyId_t id, KeyEventType_t type, uint32_t count)
-{
-    uint8_t next = (uint8_t)((s_evt_head + 1U) % EVT_QUEUE_SIZE);
-    if (next != s_evt_tail) {
-        s_evt_q[s_evt_head].id          = id;
-        s_evt_q[s_evt_head].type        = type;
-        s_evt_q[s_evt_head].press_count = count;
-        s_evt_head = next;
-    }
-}
-
-/* 开启 TIM2 两路编码器输入，并以当前计数和按键电平作为上电基准。 */
+/* ============================================================================
+ * 函数：Input_Init
+ * 功能：启动 TIM2 正交编码器接口，以当前计数作为编码器基准，并将按键初始化为松开
+ * 参数：htim_enc - 编码器模式定时器句柄（本工程为 &htim2）
+ * 返回：true 表示初始化成功，false 表示句柄为空或 HAL 启动失败
+ * ============================================================================ */
+/* <U> 启动编码器，并从松开状态开始检测按键。 */
 bool Input_Init(TIM_HandleTypeDef *htim_enc)
+/* <U> 从这里开始执行上方定义的代码块。 */
 {
+    /* <U> 空指针保护 */
     if (htim_enc == NULL) {
+        /* <U> 返回失败 */
         return false;
+    /* <U> 结束当前代码块。 */
     }
+    /* <U> 保存定时器句柄供后续轮询使用 */
     s_htim_enc = htim_enc;
     /* CubeMX 先配置 TIM2。这一行才开启两路输入，硬件根据旋钮 A/B 相自动加减计数。 */
+    /* <U> 使能 CH1 与 CH2 硬件正交计数 */
     if (HAL_TIM_Encoder_Start(s_htim_enc, TIM_CHANNEL_ALL) != HAL_OK) {
+        /* <U> 启动失败直接返回 */
         return false;
+    /* <U> 结束当前代码块。 */
     }
 
+    /* <U> 记录上电瞬间的硬件计数器初值作为基准 */
     s_prev_hw_cnt = (uint16_t)__HAL_TIM_GET_COUNTER(s_htim_enc);
-    s_enc_state.hw_cnt     = s_prev_hw_cnt;
-    s_enc_state.total_raw  = 0;
-    s_enc_state.last_diff  = 0;
-    s_enc_state.step_delta = 0;
 
+    /* <U> 获取当前系统启动毫秒时间戳 */
     uint32_t now = HAL_GetTick();
+    /* <U> 初始化编码器最后活动时间 */
     s_last_enc_move_ms = now;
+    /* <U> 初始化按键上次扫描时间 */
     s_last_key_scan_ms = now;
 
-    /* 同步初始按键状态，避免上电瞬间误触发 */
+    /* <U> 遍历全部 4 路按键 */
     for (uint8_t i = 0; i < KEY_ID_COUNT; i++) {
-        bool raw_down = (HAL_GPIO_ReadPin(s_keys[i].port, s_keys[i].pin) == GPIO_PIN_RESET);
-        s_keys[i].pressed     = raw_down;
+        /* <U> 开机时将按键状态设为松开。 */
+        s_keys[i].pressed     = false;
+        /* <U> 清零消抖稳定计数 */
         s_keys[i].stable_cnt  = 0U;
-        s_keys[i].long_fired  = raw_down;
-        s_keys[i].press_tick  = now;
-        s_keys[i].press_count = 0U;
+    /* <U> 结束本轮循环体。 */
     }
 
-    s_evt_head = 0U;
-    s_evt_tail = 0U;
+    /* <U> 清空待处理的按下事件 */
+    s_pending_keys = 0U;
+    /* <U> 清空编码器余量累加器 */
     s_detent_rem = 0;
+    /* <U> 输入模块初始化成功 */
     return true;
+/* <U> 函数执行到此结束。 */
 }
 
+/* ============================================================================
+ * 函数：Input_PollEncoderDetent
+ * 功能：读取编码器原始脉冲并换算为稳定的物理定位格（Detent）有符号步数
+ * 策略：EC11 在 TI12 四倍频模式下每转动 1 个物理定位格理论产生 4 个脉冲，
+ *       实测因机械触点特性偶发 3~5 脉冲：
+ *       1) 旋转过程中每满 ±4 脉冲立即输出 ±1 步；
+ *       2) 停止转动超过 70ms 后，若余量达 ±3 则补发 1 步，±1/±2 视为抖动清零。
+ * 返回：本轮产生的有符号物理步数（正/负对应正反转，0 表示未满一步）
+ * ============================================================================ */
 /* 以 4 个原始计数为一个定位步，暂存不足一格的有符号余量。 */
+/* <U> 把本轮硬件计数变化换成旋钮定位格数。 */
 int16_t Input_PollEncoderDetent(uint32_t now_ms)
+/* <U> 从这里开始执行上方定义的代码块。 */
 {
-    int16_t diff = Input_PollEncoder(now_ms, NULL);
+    /* <U> 定时器未绑定时返回零步，避免访问无效句柄。 */
+    if (s_htim_enc == NULL) return 0;
+    /* <U> 读取 TIM2 当前的 16 位计数。 */
+    uint16_t count = (uint16_t)__HAL_TIM_GET_COUNTER(s_htim_enc);
+    /* <U> 只取低 16 位的差值，计数器从 65535 跨到 0 也能得到 +1。 */
+    /* <U> 计算有符号差值；计数从 65535 到 0 时得到 +1。 */
+    int16_t diff = (int16_t)(count - s_prev_hw_cnt);
+    /* <U> 保存本次读数，作为下一次计算差值的基准。 */
+    s_prev_hw_cnt = count;
+    /* <U> 有移动就记下时间，供后面判断旋钮是否停稳。 */
+    if (diff != 0) s_last_enc_move_ms = now_ms;
+    /* <U> 初始化本轮输出的定位步数 */
     int16_t steps = 0;
 
+    /* <U> 若本轮检测到旋钮移动 */
     if (diff != 0) {
         /* 例：先读到 +3，还不够一步。下一次再读到 +2，累计 +5，返回 +1 步并留下 +1。 */
+        /* <U> 将原始增量叠加到余量累加器 */
         s_detent_rem = (int16_t)(s_detent_rem + diff);
+        /* <U> 正向累计每满 4 个脉冲 */
         while (s_detent_rem >= 4) {
+            /* <U> 输出正向 1 格 */
             steps++;
+            /* <U> 从余量中扣除 4 个脉冲 */
             s_detent_rem = (int16_t)(s_detent_rem - 4);
+        /* <U> 结束本轮循环体。 */
         }
+        /* <U> 反向累计每满 -4 个脉冲 */
         while (s_detent_rem <= -4) {
+            /* <U> 输出反向 1 格 */
             steps--;
+            /* <U> 从余量中加回 4 个脉冲 */
             s_detent_rem = (int16_t)(s_detent_rem + 4);
+        /* <U> 结束本轮循环体。 */
         }
+    /* <U> 若已停转超过 70ms 且尚有未结算余量 */
     } else if (s_detent_rem != 0 && (now_ms - s_last_enc_move_ms) >= 70U) {
         /* 适配实测每定位 3~5 脉冲：停顿 70ms 后，±3 吸附为 1 步，±1/±2 余量清零防误跳 */
+        /* <U> 正向余量达到 3 脉冲，判定已转完 1 格 */
         if (s_detent_rem >= 3) {
+            /* <U> 吸附补发正向 1 格 */
             steps++;
+        /* <U> 反向余量达到 -3 脉冲，判定已转完 1 格 */
         } else if (s_detent_rem <= -3) {
+            /* <U> 吸附补发反向 1 格 */
             steps--;
+        /* <U> 结束当前代码块。 */
         }
+        /* <U> 无论吸附还是舍弃，停顿后均清空残余余量 */
         s_detent_rem = 0;
+    /* <U> 结束当前代码块。 */
     }
 
+    /* <U> 返回换算出的物理定位步数 */
     return steps;
+/* <U> 函数执行到此结束。 */
 }
 
-int16_t Input_PollEncoder(uint32_t now_ms, EncoderState_t *out_state)
+/* <U> 每 5 ms 采样一次。连续四次读到新电平才承认变化，按住不会重复触发。 */
+/* <U> 扫描四个按键，并取出一个已确认的按下事件。 */
+bool Input_PollKeys(uint32_t now_ms, KeyId_t *out_evt)
+/* <U> 从这里开始执行上方定义的代码块。 */
 {
-    if (s_htim_enc == NULL) {
-        return 0;
-    }
-
-    uint16_t cur_cnt = (uint16_t)__HAL_TIM_GET_COUNTER(s_htim_enc);
-    /* 利用有符号 16 位补码减法天然处理 0 <-> 65535 计数器回绕 */
-    /* 例：计数从 65534 跳到 1，实际前进 3 格。差值 -65533 取低 16 位后为 +3。
-     * 反向同理得到 -3，前提是两次轮询之间的净变化少于 32768。 */
-    int16_t diff = (int16_t)(cur_cnt - s_prev_hw_cnt);
-    s_prev_hw_cnt = cur_cnt;
-    s_enc_state.hw_cnt = cur_cnt;
-
-    if (diff != 0) {
-        if ((now_ms - s_last_enc_move_ms) > ENC_BURST_RESET_MS) {
-            s_enc_state.step_delta = diff;
-        } else {
-            s_enc_state.step_delta = (int16_t)(s_enc_state.step_delta + diff);
-        }
-        s_last_enc_move_ms    = now_ms;
-        s_enc_state.last_diff = diff;
-        s_enc_state.total_raw += (int32_t)diff;
-    }
-
-    if (out_state != NULL) {
-        *out_state = s_enc_state;
-    }
-    return diff;
-}
-
-/* 先按时间间隔采样，再弹出一个事件。调用方可循环读取，直到队列为空。 */
-bool Input_PollKeys(uint32_t now_ms, KeyEvent_t *out_evt)
-{
-    if ((now_ms - s_last_key_scan_ms) >= KEY_SCAN_PERIOD_MS) {
+    /* <U> 距上次采样满 5 ms 才读 GPIO。 */
+    if (now_ms - s_last_key_scan_ms >= KEY_SCAN_PERIOD_MS) {
+        /* <U> 记下实际采样时刻，控制下次读取间隔。 */
         s_last_key_scan_ms = now_ms;
-
-        for (uint8_t i = 0; i < KEY_ID_COUNT; i++) {
-            KeyCtx_t *k = &s_keys[i];
-            /* 本板按键有上拉。松开为高电平，按下接地时读到 GPIO_PIN_RESET。 */
-            bool raw_down = (HAL_GPIO_ReadPin(k->port, k->pin) == GPIO_PIN_RESET);
-
-            /* 连续四次采样不同才改变确认状态，抖回原电平就清零。 */
-            if (raw_down != k->pressed) {
-                k->stable_cnt++;
-                /* 两次采样至少隔 5 ms，连续 4 次都读到新状态才确认。中途抖回去，计数会清零。 */
-                if (k->stable_cnt >= KEY_DEBOUNCE_TICKS) {
-                    k->stable_cnt = 0U;
-                    k->pressed    = raw_down;
-                    if (raw_down) {
-                        k->press_tick = now_ms;
-                        k->long_fired = false;
-                        k->press_count++;
-                        PushKeyEvent((KeyId_t)i, KEY_EVT_PRESS, k->press_count);
-                    } else {
-                        PushKeyEvent((KeyId_t)i, KEY_EVT_RELEASE, k->press_count);
-                    }
-                }
-            } else {
-                k->stable_cnt = 0U;
-                /* 从确认按下起计算约 700 ms，long_fired 确保按住期间只发一次长按事件。 */
-                if (k->pressed && !k->long_fired &&
-                    (now_ms - k->press_tick) >= KEY_LONG_PRESS_MS) {
-                    k->long_fired = true;
-                    PushKeyEvent((KeyId_t)i, KEY_EVT_LONG_PRESS, k->press_count);
-                }
+        /* <U> 每次采样都检查四个按键。 */
+        for (unsigned i = 0; i < KEY_ID_COUNT; ++i) {
+            /* <U> 取出当前键的 GPIO 和消抖状态。 */
+            KeyCtx_t *key = &s_keys[i];
+            /* <U> 按键接地为有效，读到低电平表示按下。 */
+            bool down = HAL_GPIO_ReadPin(key->port, key->pin) == GPIO_PIN_RESET;
+            /* <U> 如果当前采样与已确认状态相同，变化没有持续发生。 */
+            if (down == key->pressed) {
+                /* <U> 重新开始累计，零散的抖动不会拼成一次按压。 */
+                key->stable_cnt = 0U;
+            /* <U> 连续四次读到新状态才确认，共约 20 ms。 */
+            } else if (++key->stable_cnt >= KEY_DEBOUNCE_TICKS) {
+                /* <U> 新状态已确认，为下一次变化清零计数。 */
+                key->stable_cnt = 0U;
+                /* <U> 记住消抖后的按下或松开状态。 */
+                key->pressed = down;
+                /* <U> 只在确认按下时置位；松开后允许下次按下重新触发。 */
+                if (down) s_pending_keys |= (1U << i);
+            /* <U> 结束当前代码块。 */
             }
+        /* <U> 结束本轮循环体。 */
         }
+    /* <U> 结束当前代码块。 */
     }
-
-    /* 读写位置不同表示队列里还有事件。取模让读位置走到数组末尾后回到开头。 */
-    if (s_evt_tail != s_evt_head) {
-        if (out_evt != NULL) {
-            *out_evt = s_evt_q[s_evt_tail];
+    /* <U> 按键号依次查看哪些已确认事件尚未取走。 */
+    for (unsigned i = 0; i < KEY_ID_COUNT; ++i) {
+        /* <U> 测试第 i 位，判断对应键是否等待读取。 */
+        if (s_pending_keys & (1U << i)) {
+            /* <U> 清除已取走的位，其他同时按下的键继续保留。 */
+            s_pending_keys &= ~(1U << i);
+            /* <U> 通过输出指针把本次按键的编号交给应用。 */
+            *out_evt = (KeyId_t)i;
+            /* <U> 通知调用者本次取到了一个按键。 */
+            return true;
+        /* <U> 结束当前代码块。 */
         }
-        s_evt_tail = (uint8_t)((s_evt_tail + 1U) % EVT_QUEUE_SIZE);
-        return true;
+    /* <U> 结束本轮循环体。 */
     }
+    /* <U> 所有按键均无待取事件，结束本轮轮询。 */
     return false;
-}
-
-bool Input_IsKeyPressed(KeyId_t id)
-{
-    if (id >= KEY_ID_COUNT) {
-        return false;
-    }
-    return s_keys[id].pressed;
-}
-
-const char *Input_GetKeyName(KeyId_t id)
-{
-    if (id >= KEY_ID_COUNT) {
-        return "?";
-    }
-    return s_keys[id].name;
+/* <U> 函数执行到此结束。 */
 }

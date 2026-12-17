@@ -1,55 +1,73 @@
+/** <U>
+ * ============================================================================
+ * @file    input.h
+ * @brief   人机输入模块接口声明（EC11 旋转编码器 + 4 路机械按键消抖状态机）
+ *
+ * 【模块功能说明】
+ * 1. 旋转编码器：利用 STM32 TIM2 硬件正交解码模式（TI12）实时追踪 EC11
+ *    旋钮转动，自动处理 16 位计数器回绕，并将每 4 个正交计数边沿换算为
+ *    1 个物理定位格（Detent）。
+ * 2. 机械按键：管理板载 4 路低电平有效按键（编码器中键、收藏、收藏列表、
+ *    自动搜台），提供 20ms 软件消抖与按下事件
+ *    轮询输出，避免阻塞主循环。
+ * ============================================================================
+ */
+/* <U> 防止头文件重复包含的宏卫士开始 */
 #ifndef __INPUT_H
+/* <U> 定义头文件保护宏 */
 #define __INPUT_H
 
+/* <U> 若在 C++ 环境中引用本头文件 */
 #ifdef __cplusplus
+/* <U> 以 C 链接方式声明接口 */
 extern "C" {
+/* <U> 结束 C++ 判断 */
 #endif
 
+/* <U> 引入 CubeMX 生成的引脚宏定义（ENC_Pin 等）与 HAL 库 */
 #include "main.h"
+/* <U> 引入布尔类型 bool */
 #include <stdbool.h>
+/* <U> 引入标准定宽整型 */
 #include <stdint.h>
 
+/* ============================================================================
+ * 按键编号枚举（与原理图 GPIO 引脚一一对应）
+ * ============================================================================ */
+/* <U> 定义按键逻辑 ID 枚举 */
 typedef enum {
-    KEY_ID_ENC = 0,       /* PA2: 编码器按压 */
-    KEY_ID_COLLECT,       /* PB12: Collect 收藏 */
-    KEY_ID_FAVORITES,     /* PB13: Favorites 切换收藏 */
-    KEY_ID_SCAN,          /* PB14: Scan 自动搜台 */
+    /* <U> PA2: 编码器自带按压中键（收藏夹中确认选台） */
+    KEY_ID_ENC = 0,
+    /* <U> PB12: Collect 键（单按收藏当前电台） */
+    KEY_ID_COLLECT,
+    /* <U> PB13: Favorites 键（切换频率主界面/收藏列表） */
+    KEY_ID_FAVORITES,
+    /* <U> PB14: Scan 键（单按启动/取消全频段自动扫频） */
+    KEY_ID_SCAN,
+    /* <U> 按键总数哨兵值（用于数组长度与循环上限） */
     KEY_ID_COUNT
+/* <U> 按键编号类型别名 */
 } KeyId_t;
 
-typedef enum {
-    KEY_EVT_NONE = 0,
-    KEY_EVT_PRESS,        /* 消抖确认按下（单次触发） */
-    KEY_EVT_LONG_PRESS,   /* 按住达到长按阈值（单次触发） */
-    KEY_EVT_RELEASE       /* 消抖确认松开 */
-} KeyEventType_t;
-
-typedef struct {
-    KeyId_t id;
-    KeyEventType_t type;
-    uint32_t press_count; /* 该按键累计消抖按下次数 */
-} KeyEvent_t;
-
-typedef struct {
-    uint16_t hw_cnt;      /* TIM2->CNT 原始 16 位计数值 (0..65535) */
-    int32_t  total_raw;   /* 上电以来带符号累计原始增量（自动处理回绕） */
-    int16_t  last_diff;   /* 最近一次轮询的非零差值 */
-    int16_t  step_delta;  /* 单次扭动(停顿>250ms后重新扭动)累计差值，用于测单定位增量 */
-} EncoderState_t;
-
+/* ============================================================================
+ * 输入模块对外接口函数声明
+ * ============================================================================ */
 /* 以下轮询接口使用 HAL_GetTick() 的毫秒值。初始化需要传入编码器定时器。 */
+/* <U> 初始化编码器硬件接口及全部按键消抖状态机 */
 bool Input_Init(TIM_HandleTypeDef *htim_enc);
-/* 返回本轮读取的原始增量。out_state 可为空。同一轮选择一个编码器轮询接口。 */
-int16_t Input_PollEncoder(uint32_t now_ms, EncoderState_t *out_state);
 /* 返回本轮换算出的有符号定位步数，0 表示还没有完成一步。 */
+/* <U> 读取经 4 分频换算后的物理定位格步数（正=顺时针，负=逆时针） */
 int16_t Input_PollEncoderDetent(uint32_t now_ms);
 /* 返回 true 时表示取出一个按键事件，事件内容写入 out_evt。 */
-bool Input_PollKeys(uint32_t now_ms, KeyEvent_t *out_evt);
-bool Input_IsKeyPressed(KeyId_t id);
-const char *Input_GetKeyName(KeyId_t id);
+/* <U> 扫描 4 路按键状态机，每次调用最多弹出 1 个就绪事件 */
+bool Input_PollKeys(uint32_t now_ms, KeyId_t *out_evt);
 
+/* <U> 结束 C++ 兼容判断 */
 #ifdef __cplusplus
+/* <U> 结束 extern "C" */
 }
+/* <U> 结束 #ifdef __cplusplus */
 #endif
 
-#endif /* __INPUT_H */
+/* <U> 结束头文件保护宏 */
+#endif

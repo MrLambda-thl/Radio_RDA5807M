@@ -72,8 +72,11 @@ void NMI_Handler(void)
 
   /* USER CODE END NonMaskableInt_IRQn 0 */
   /* USER CODE BEGIN NonMaskableInt_IRQn 1 */
+   /* <U> 进入不可屏蔽中断的默认处理循环。 */
    while (1)
+  /* <U> 从这里开始执行上方定义的代码块。 */
   {
+  /* <U> 结束当前代码块。 */
   }
   /* USER CODE END NonMaskableInt_IRQn 1 */
 }

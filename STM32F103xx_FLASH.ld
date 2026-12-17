@@ -56,8 +56,14 @@ ENTRY(Reset_Handler)
 MEMORY
 {
 RAM (xrw)      : ORIGIN = 0x20000000, LENGTH = 20K
-FLASH (rx)      : ORIGIN = 0x8000000, LENGTH = 64K
+/* <U> 固件使用前 62 KB，防止链接时占用存档页。 */
+FLASH (rx)      : ORIGIN = 0x8000000, LENGTH = 62K
+/* <U> 最后两个 1 KB 页用于保存频率和收藏。 */
+RADIO_STORE (r) : ORIGIN = 0x0800F800, LENGTH = 2K
 }
+
+/* <U> 将存档区首地址导出给 radio_store.c。 */
+__radio_store_start = ORIGIN(RADIO_STORE);
 
 /* Highest address of the user mode stack */
 _estack = ORIGIN(RAM) + LENGTH(RAM);    /* end of RAM */
